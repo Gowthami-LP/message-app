@@ -15,6 +15,7 @@ def signup_payload():
 
 
 def test_username_available(test_client: TestClient):
+    """Check whether a new username is available."""
     response = test_client.get(
         "/api/available",
         params={"username": "gowthami"},
@@ -25,6 +26,7 @@ def test_username_available(test_client: TestClient):
 
 
 def test_signup_success(test_client: TestClient):
+    """Register a new user successfully."""
     response = test_client.post(
         "/api/signup",
         json=signup_payload(),
@@ -36,6 +38,7 @@ def test_signup_success(test_client: TestClient):
 
 
 def test_duplicate_signup(test_client: TestClient):
+    """Prevent registering the same username twice."""
     payload = signup_payload()
 
     first_response = test_client.post(
@@ -55,6 +58,7 @@ def test_duplicate_signup(test_client: TestClient):
 
 
 def test_signup_requires_app_header(test_client: TestClient):
+    """Reject signup requests without the required application header."""
     response = test_client.post(
         "/api/signup",
         json=signup_payload(),
@@ -65,6 +69,7 @@ def test_signup_requires_app_header(test_client: TestClient):
 
 
 def test_signup_rejects_short_password(test_client: TestClient):
+    """Reject passwords that do not meet the minimum length."""
     payload = signup_payload()
     payload["password"] = "short"
 
@@ -78,6 +83,7 @@ def test_signup_rejects_short_password(test_client: TestClient):
 
 
 def test_signin_success_and_session_cookie(test_client: TestClient):
+    """Authenticate a user and verify the session cookie."""
     test_client.post(
         "/api/signup",
         json=signup_payload(),
@@ -104,6 +110,7 @@ def test_signin_success_and_session_cookie(test_client: TestClient):
 
 
 def test_signin_rejects_wrong_password(test_client: TestClient):
+    """Reject signin attempts with an incorrect password."""
     test_client.post(
         "/api/signup",
         json=signup_payload(),
@@ -124,12 +131,14 @@ def test_signin_rejects_wrong_password(test_client: TestClient):
 
 
 def test_current_user_requires_signin(test_client: TestClient):
+    """Prevent unauthenticated users from accessing their profile."""
     response = test_client.get("/api/me")
 
     assert response.status_code == 401
 
 
 def test_current_user_after_signin(test_client: TestClient):
+    """Return the current user's information after signin."""
     test_client.post(
         "/api/signup",
         json=signup_payload(),
@@ -155,6 +164,7 @@ def test_current_user_after_signin(test_client: TestClient):
 
 
 def test_logout_and_reject_old_session(test_client: TestClient):
+    """Invalidate the session after logout."""
     test_client.post(
         "/api/signup",
         json=signup_payload(),
