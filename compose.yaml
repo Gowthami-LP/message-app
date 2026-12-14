@@ -25,8 +25,15 @@ services:
   app:
     build: .
     environment:
-      MONGO_URI: mongodb://mongo:27017
-      REDIS_URL: redis://redis:6379/0
+      MONGO_URI: ${DOCKER_MONGO_URI:-mongodb://mongo:27017}
+      MONGO_DB: ${MONGO_DB:-message_app}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379/0}
+      RABBITMQ_URL: ${DOCKER_RABBITMQ_URL:?Set DOCKER_RABBITMQ_URL in .env}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      SESSION_COOKIE_NAME: ${SESSION_COOKIE_NAME:-chat_session}
+      SESSION_LIFETIME_SECONDS: ${SESSION_LIFETIME_SECONDS:-28800}
+      APP_HEADER_VALUE: ${APP_HEADER_VALUE:-chat}
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -34,7 +41,47 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: message-app-rabbitmq
+    restart: unless-stopped
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?Set RABBITMQ_DEFAULT_USER in .env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS in .env}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    build:
+      context: .
+    container_name: message-app-worker
+    command: python -m backend.rabbitmq_worker
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      RABBITMQ_URL: ${DOCKER_RABBITMQ_URL:?Set DOCKER_RABBITMQ_URL in .env}
+      MONGO_URI: ${DOCKER_MONGO_URI:-mongodb://mongo:27017}
+      MONGO_DB: ${MONGO_DB:-message_app}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
 
 volumes:
   accounts:
   redis_data:
+  rabbitmq_data:

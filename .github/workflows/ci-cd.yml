@@ -73,11 +73,23 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      rabbitmq:
+        image: rabbitmq:4-alpine
+        ports:
+          - 5672:5672
+        env:
+          RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "-rabbit loopback_users none"
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     env:
       MONGO_URI: mongodb://127.0.0.1:27017
       MONGO_DB: message_app_test
       REDIS_URL: redis://127.0.0.1:6379/1
+      RABBITMQ_URL: amqp://guest:guest@127.0.0.1:5672/
 
     steps:
       - name: Checkout source code
