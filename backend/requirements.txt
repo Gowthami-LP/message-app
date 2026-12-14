@@ -2,3 +2,4 @@ fastapi==0.141.1
 uvicorn==0.52.1
 pymongo==4.20.3
 argon2-cffi==25.1.0
+redis==6.4.0
