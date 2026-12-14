@@ -1,14 +1,15 @@
 """Same-origin cookie authentication for the messaging app tutorial."""
 
 import hashlib
+import hmac
 import logging
-import os
 import re
 import secrets
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from aio_pika.exceptions import AMQPException
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from fastapi import FastAPI, Header, HTTPException, Request, Response
@@ -20,27 +21,40 @@ from pymongo import MongoClient
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from redis.exceptions import RedisError
 
+from backend.config import (
+    APP_HEADER_VALUE,
+    COOKIE_SECURE,
+    MONGO_DB,
+    MONGO_URI,
+    SESSION_COOKIE_NAME,
+    SESSION_LIFETIME_SECONDS,
+    SESSION_SECRET,
+)
+from backend.rabbitmq_client import close_rabbitmq, connect_rabbitmq
+from backend.rabbitmq_producer import publish_user_registered
 from backend.redis_client import close_redis_connection, redis_client
+
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------
 # 1. DATABASE CONFIGURATION
 # --------------------------------------------------
 
 client = MongoClient(
-    os.getenv("MONGO_URI", "mongodb://127.0.0.1:27017"),
+    MONGO_URI,
     serverSelectionTimeoutMS=4000,
     connect=False,
 )
 
-db = client[os.getenv("MONGO_DB", "message_app")]
+db = client[MONGO_DB]
 
 hasher = PasswordHasher()
 dummy_hash = hasher.hash(secrets.token_urlsafe(32))
 
-secure = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+secure = COOKIE_SECURE
 
-lifetime = 8 * 3600
-cookie = "chat_session"
+lifetime = SESSION_LIFETIME_SECONDS
+cookie = SESSION_COOKIE_NAME
 
 
 # --------------------------------------------------
@@ -53,6 +67,10 @@ def now():
 
 
 def digest(token):
+    if SESSION_SECRET:
+        return hmac.new(
+            SESSION_SECRET.encode(), token.encode(), hashlib.sha256
+        ).hexdigest()
     return hashlib.sha256(token.encode()).hexdigest()
 
 
@@ -81,9 +99,18 @@ async def lifespan(app: FastAPI):
         client.close()
         raise RuntimeError("Redis connection failed")
 
+    # Connect to RabbitMQ on startup (non-fatal if broker is unavailable)
+    try:
+        await connect_rabbitmq()
+    except (AMQPException, OSError, TimeoutError, RuntimeError):
+        logger.warning(
+            "RabbitMQ unavailable during startup; event publishing will retry on demand."
+        )
+
     yield
 
     # Close connections during shutdown
+    await close_rabbitmq()
     close_redis_connection()
     client.close()
 
@@ -99,8 +126,8 @@ app = FastAPI(title="Message app", lifespan=lifespan)
 @app.middleware("http")
 async def protect(request: Request, call_next):
 
-    # Every POST request must contain X-App: chat.
-    if request.method == "POST" and request.headers.get("X-App") != "chat":
+    # Every POST request must contain the expected X-App header.
+    if request.method == "POST" and request.headers.get("X-App") != APP_HEADER_VALUE:
         return JSONResponse({"detail": "Missing X-App header."}, status_code=403)
 
     response = await call_next(request)
@@ -259,7 +286,9 @@ def available(request: Request, username: str):
 
 
 @app.post("/api/signup", status_code=201)
-def signup(data: Signup, request: Request, x_app: str = Header(..., alias="X-App")):
+async def signup(
+    data: Signup, request: Request, x_app: str = Header(..., alias="X-App")
+):
 
     limit(request, "signup", 8)
 
@@ -270,7 +299,7 @@ def signup(data: Signup, request: Request, x_app: str = Header(..., alias="X-App
     user["created_at"] = now()
 
     try:
-        db.users.insert_one(user)
+        result = db.users.insert_one(user)
 
     except DuplicateKeyError:
         raise HTTPException(409, "Username taken. Choose another one.")
@@ -280,9 +309,15 @@ def signup(data: Signup, request: Request, x_app: str = Header(..., alias="X-App
     try:
         redis_client.delete(cache_key)
     except RedisError:
-        logging.getLogger(__name__).exception(
-            "Failed to invalidate username availability cache"
+        logger.exception("Failed to invalidate username availability cache")
+
+    try:
+        await publish_user_registered(
+            user_id=str(result.inserted_id),
+            username=data.username,
         )
+    except (AMQPException, OSError, TimeoutError, RuntimeError):
+        logger.exception("Failed to publish user registration event")
 
     return {"username": data.username}
 
