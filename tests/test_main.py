@@ -15,14 +15,46 @@ def signup_payload():
 
 
 def test_username_available(test_client: TestClient):
-    """Check whether a new username is available."""
-    response = test_client.get(
+    """Check whether a new username is available and cached in Redis."""
+    first_response = test_client.get(
         "/api/available",
         params={"username": "gowthami"},
     )
 
-    assert response.status_code == 200
-    assert response.json() == {"available": True}
+    assert first_response.status_code == 200
+    assert first_response.json() == {"available": True, "cache": "miss"}
+
+    second_response = test_client.get(
+        "/api/available",
+        params={"username": "gowthami"},
+    )
+
+    assert second_response.status_code == 200
+    assert second_response.json() == {"available": True, "cache": "hit"}
+
+
+def test_signup_invalidates_username_cache(test_client: TestClient):
+    """Invalidate cached username availability after signup."""
+    before_signup = test_client.get(
+        "/api/available",
+        params={"username": "gowthami"},
+    )
+    assert before_signup.status_code == 200
+    assert before_signup.json() == {"available": True, "cache": "miss"}
+
+    signup_response = test_client.post(
+        "/api/signup",
+        json=signup_payload(),
+        headers={"X-App": "chat"},
+    )
+    assert signup_response.status_code == 201
+
+    after_signup = test_client.get(
+        "/api/available",
+        params={"username": "gowthami"},
+    )
+    assert after_signup.status_code == 200
+    assert after_signup.json() == {"available": False, "cache": "miss"}
 
 
 def test_signup_success(test_client: TestClient):

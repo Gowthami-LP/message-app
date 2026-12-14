@@ -1,6 +1,7 @@
 """Same-origin cookie authentication for the messaging app tutorial."""
 
 import hashlib
+import logging
 import os
 import re
 import secrets
@@ -15,8 +16,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, field_validator
-from pymongo import MongoClient, ReturnDocument
+from pymongo import MongoClient
 from pymongo.errors import DuplicateKeyError, PyMongoError
+from redis.exceptions import RedisError
+
+from backend.redis_client import close_redis_connection, redis_client
 
 # --------------------------------------------------
 # 1. DATABASE CONFIGURATION
@@ -66,15 +70,21 @@ def revoke(request):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-
+    # Existing MongoDB indexes
     db.users.create_index("username", unique=True)
-
     db.sessions.create_index("expires_at", expireAfterSeconds=0)
 
-    db.attempts.create_index("expires_at", expireAfterSeconds=0)
+    # Check Redis connection during startup
+    try:
+        redis_client.ping()
+    except RedisError:
+        client.close()
+        raise RuntimeError("Redis connection failed")
 
     yield
 
+    # Close connections during shutdown
+    close_redis_connection()
     client.close()
 
 
@@ -123,6 +133,14 @@ async def unavailable(request: Request, error: PyMongoError):
     )
 
 
+@app.exception_handler(RedisError)
+async def redis_unavailable(request: Request, error: RedisError):
+    return JSONResponse(
+        {"detail": "Redis unavailable. Please retry."},
+        status_code=503,
+    )
+
+
 # --------------------------------------------------
 # 6. PYDANTIC MODELS / REQUEST VALIDATION
 # --------------------------------------------------
@@ -164,23 +182,29 @@ class Signup(Credentials):
 
 
 def limit(request: Request, action: str, maximum: int):
-
+    """
+    Count API requests using Redis.
+    Each client IP and action gets a separate counter.
+    Counters use a fixed one-minute time window.
+    """
     stamp = now()
+    minute = int(stamp.timestamp()) // 60
+    client_ip = request.client.host if request.client else "unknown"
+    key = f"rate:{action}:{client_ip}:{minute}"
 
-    key = f"{action}:{request.client.host}:{int(stamp.timestamp()) // 60}"
+    # Execute INCR and EXPIRE together.
+    # Redis pipeline transaction prevents another command
+    # from being interleaved between these two operations.
+    with redis_client.pipeline(transaction=True) as pipe:
+        pipe.incr(key)
+        pipe.expire(key, 120)
+        count, _ = pipe.execute()
 
-    row = db.attempts.find_one_and_update(
-        {"_id": key},
-        {
-            "$inc": {"count": 1},
-            "$setOnInsert": {"expires_at": stamp + timedelta(minutes=2)},
-        },
-        upsert=True,
-        return_document=ReturnDocument.AFTER,
-    )
-
-    if row["count"] > maximum:
-        raise HTTPException(429, "Too many requests. Try again in a minute.")
+    if count > maximum:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Try again in a minute.",
+        )
 
 
 # --------------------------------------------------
@@ -190,7 +214,7 @@ def limit(request: Request, action: str, maximum: int):
 
 @app.get("/api/available")
 def available(request: Request, username: str):
-
+    # Apply Redis rate limiting.
     limit(request, "check", 90)
 
     username = username.strip().lower()
@@ -198,9 +222,35 @@ def available(request: Request, username: str):
     if not re.fullmatch(r"[a-z0-9_]{3,30}", username):
         raise HTTPException(422, "Invalid username.")
 
-    user = db.users.find_one({"username": username}, {"_id": 1})
+    # Create a unique cache key.
+    cache_key = f"username:available:{username}"
 
-    return {"available": user is None}
+    # 1. Check Redis first.
+    cached_value = redis_client.get(cache_key)
+    if cached_value is not None:
+        return {
+            "available": cached_value == "1",
+            "cache": "hit",
+        }
+
+    # 2. Cache miss: check MongoDB.
+    user = db.users.find_one(
+        {"username": username},
+        {"_id": 1},
+    )
+    is_available = user is None
+
+    # 3. Store result in Redis for 30 seconds.
+    redis_client.setex(
+        cache_key,
+        30,
+        "1" if is_available else "0",
+    )
+
+    return {
+        "available": is_available,
+        "cache": "miss",
+    }
 
 
 # --------------------------------------------------
@@ -224,6 +274,15 @@ def signup(data: Signup, request: Request, x_app: str = Header(..., alias="X-App
 
     except DuplicateKeyError:
         raise HTTPException(409, "Username taken. Choose another one.")
+
+    # Remove cached username availability after successful signup.
+    cache_key = f"username:available:{data.username}"
+    try:
+        redis_client.delete(cache_key)
+    except RedisError:
+        logging.getLogger(__name__).exception(
+            "Failed to invalidate username availability cache"
+        )
 
     return {"username": data.username}
 
